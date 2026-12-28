@@ -7,63 +7,37 @@
 // even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the LICENSE file, or <https://www.gnu.org/licenses/>.
 
-// MSX2 tile -> mode 2 sprite converter. Usage: msx2sprite [image.png|image.sc5] [palette.pl5]
+// MSX2 tile -> mode 2 sprite converter. GUI; see cli.h for command line use.
 #include <GLFW/glfw3.h>
-#include <algorithm>
-#include <cstdio>
-#include <fstream>
 #include <filesystem>
 #include <string>
 #include <nfd.h>
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
-#define STBI_WINDOWS_UTF8
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
-#include "optimizer.h"
+#include "cli.h"
 
-struct App {
-    char imagePath[512] = "", palPath[512] = "";
-    std::string status = "Load an image and a .pl5 palette (or drop the files on the window).";
-
-    msx::Palette pal{};
-    std::vector<uint8_t> palData;     // raw file, may hold several 32-byte palettes
-    int palBank = 0;
-
-    int w = 0, h = 0;
-    bool isSc5 = false;
-    std::vector<uint8_t> source;      // PNG: RGBA, SC5: one index per pixel
-    std::vector<uint8_t> indexed;     // palette index or TRANSPARENT
-
-    GLuint texture = 0;
-    float zoom = 3.0f;
-    bool showConverted = true;
-    int background = 0;               // palette index treated as transparent
-    int maxSprites = 4;
-    int selX = -1, selY = -1;
-    msx::Result result;
-    msx::Converter converter;
-
-    msx::Palette basePal{};           // as loaded; pal is basePal reordered by perm
-    msx::Perm perm = msx::identity();
-    bool palHeader = false;
-    std::vector<uint8_t> pixels;      // full image in the new indices, for saving
-    std::vector<uint8_t> sc5File;
-    std::array<bool, 16> locked{};
-    msx::Optimizer optimizer;
-    bool optimising = false;
-    std::string report;
-    int selColor = 0;
-};
+// Folder to start a dialog in: the given folder, or the one holding the given file.
+static std::string startFolder(const char* text) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!text || !*text) return "";
+    fs::path p = fs::absolute(fs::u8path(text), ec);
+    if (ec) return "";
+    if (!fs::is_directory(p, ec)) p = p.parent_path();   // also works for a mistyped file name
+    if (!fs::is_directory(p, ec)) return "";
+    return p.make_preferred().u8string();                // Windows needs backslashes
+}
 
 // Native open/save dialog. Returns an empty string when cancelled.
 static std::string fileDialog(App& a, bool save, const char* name, const char* spec,
-                              const char* defaultName = nullptr) {
+                              const char* defaultName = nullptr, const char* startAt = nullptr) {
+    std::string folder = startFolder(startAt);
+    const nfdu8char_t* dir = folder.empty() ? nullptr : folder.c_str();
     nfdu8filteritem_t filter{name, spec};
     nfdu8char_t* out = nullptr;
-    nfdresult_t r = save ? NFD_SaveDialogU8(&out, &filter, 1, nullptr, defaultName)
-                         : NFD_OpenDialogU8(&out, &filter, 1, nullptr);
+    nfdresult_t r = save ? NFD_SaveDialogU8(&out, &filter, 1, dir, defaultName)
+                         : NFD_OpenDialogU8(&out, &filter, 1, dir);
     if (r == NFD_ERROR) a.status = std::string("File dialog failed: ") + NFD_GetError();
     if (r != NFD_OKAY) return "";
     std::string path = out;
@@ -71,206 +45,13 @@ static std::string fileDialog(App& a, bool save, const char* name, const char* s
     return path;
 }
 
-// Paths are UTF-8, also on Windows.
-static std::filesystem::path fsPath(const std::string& p) { return std::filesystem::u8path(p); }
-
-static std::vector<uint8_t> readFile(const char* path) {
-    std::ifstream f(fsPath(path), std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-
-static std::string lowerExt(const std::string& p) {
-    auto dot = p.find_last_of('.');
-    std::string e = dot == std::string::npos ? "" : p.substr(dot + 1);
-    for (char& c : e) c = char(std::tolower((unsigned char)c));
-    return e;
-}
-
-static msx::Tile tileAt(const App& a, int tx, int ty) {
-    msx::Tile t;
-    for (int y = 0; y < 16; ++y)
-        for (int x = 0; x < 16; ++x) {
-            int px = tx * 16 + x, py = ty * 16 + y;
-            t[y][x] = (px < a.w && py < a.h) ? a.indexed[py * a.w + px] : msx::TRANSPARENT;
-        }
-    return t;
-}
-
-// Re-map the source to the palette, rebuild the texture and the selected tile.
-static void refresh(App& a) {
-    if (a.w == 0) return;
-    for (int i = 0; i < 16; ++i) a.pal[a.perm[i]] = a.basePal[i];
-    a.indexed.assign(size_t(a.w) * a.h, msx::TRANSPARENT);
-    a.pixels.assign(size_t(a.w) * a.h, uint8_t(a.background));
-    std::vector<uint8_t> rgba(size_t(a.w) * a.h * 4, 0);
-    for (size_t i = 0; i < a.indexed.size(); ++i) {
-        int idx = -1;
-        if (a.isSc5) {
-            idx = a.source[i];
-        } else if (a.source[i * 4 + 3] >= 128) {
-            msx::RGB c{a.source[i * 4], a.source[i * 4 + 1], a.source[i * 4 + 2]};
-            idx = 0;
-            for (int p = 1; p < 16; ++p)
-                if (msx::colorDist(c, a.basePal[p]) < msx::colorDist(c, a.basePal[idx])) idx = p;
-        }
-        if (idx >= 0) a.pixels[i] = uint8_t(idx = a.perm[idx]);
-        if (idx >= 0 && idx != a.background) {
-            if (idx == 0) {   // sprites use colours 1..15: take the closest one
-                idx = 1;
-                for (int p = 2; p < 16; ++p)
-                    if (msx::colorDist(a.pal[0], a.pal[p]) < msx::colorDist(a.pal[0], a.pal[idx])) idx = p;
-            }
-            a.indexed[i] = uint8_t(idx);
-        }
-        if (!a.showConverted && !a.isSc5) {
-            std::copy_n(&a.source[i * 4], 4, &rgba[i * 4]);
-        } else {
-            int shown = a.isSc5 ? a.pixels[i] : idx;
-            if (shown < 0) continue;
-            msx::RGB c = a.pal[shown];
-            rgba[i * 4] = c.r; rgba[i * 4 + 1] = c.g; rgba[i * 4 + 2] = c.b; rgba[i * 4 + 3] = 255;
-        }
-    }
-    if (!a.texture) glGenTextures(1, &a.texture);
-    glBindTexture(GL_TEXTURE_2D, a.texture);
+static void uploadTexture(GLuint& tex, int w, int h, const std::vector<uint8_t>& rgba) {
+    if (!tex) glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, a.w, a.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    if (a.selX >= 0) a.result = a.converter.convert(tileAt(a, a.selX, a.selY), a.pal, a.maxSprites);
-}
-
-static void applyPalette(App& a) {
-    const uint8_t* d = a.palData.data() + a.palBank * 32;
-    for (int i = 0; i < 16; ++i) {
-        // byte 0: 0RRR0BBB, byte 1: 00000GGG
-        auto scale = [](int v) { return uint8_t((v & 7) * 255 / 7); };
-        a.basePal[i] = {scale(d[i * 2] >> 4), scale(d[i * 2 + 1]), scale(d[i * 2])};
-    }
-    a.perm = msx::identity();
-    a.pal = a.basePal;
-    a.optimising = false;
-    a.report.clear();
-    refresh(a);
-}
-
-static void loadPalette(App& a) {
-    auto d = readFile(a.palPath);
-    a.palHeader = d.size() >= 39 && d[0] == 0xFE;
-    if (a.palHeader) d.erase(d.begin(), d.begin() + 7);   // BSAVE header
-    if (d.size() < 32) { a.status = "Palette not loaded: need at least 32 bytes."; return; }
-    a.palData = d;
-    a.palBank = 0;
-    a.status = "Palette loaded.";
-    applyPalette(a);
-}
-
-// GE5 files carry the palette in the VRAM dump, at address 0x7680 (32 bytes).
-static bool loadEmbeddedPalette(App& a, const std::vector<uint8_t>& d) {
-    size_t start = d[1] | (d[2] << 8);
-    if (start > 0x7680) return false;
-    size_t off = 7 + 0x7680 - start;
-    if (d.size() < off + 32) return false;
-    std::vector<uint8_t> p(d.begin() + off, d.begin() + off + 32);
-    if (std::all_of(p.begin(), p.end(), [](uint8_t b) { return b == 0; })) return false;
-    a.palData = p;
-    a.palBank = 0;
-    a.palHeader = false;
-    applyPalette(a);
-    return true;
-}
-
-static void loadImage(App& a) {
-    std::string ext = lowerExt(a.imagePath);
-    if (ext == "png") {
-        int w, h, n;
-        stbi_uc* px = stbi_load(a.imagePath, &w, &h, &n, 4);
-        if (!px) { a.status = std::string("PNG not loaded: ") + stbi_failure_reason(); return; }
-        GLint maxTex = 0;
-        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
-        if (w > maxTex || h > maxTex) { stbi_image_free(px); a.status = "PNG is too large."; return; }
-        a.source.assign(px, px + size_t(w) * h * 4);
-        stbi_image_free(px);
-        a.w = w; a.h = h; a.isSc5 = false;
-        a.sc5File.clear();
-    } else {
-        auto d = readFile(a.imagePath);
-        if (d.size() < 7 + 128 || d[0] != 0xFE) {
-            a.status = "SC5/GE5 not loaded: expected an uncompressed BSAVE file.";
-            return;
-        }
-        // Full VRAM dumps go past the bitmap (sprite/palette tables), so cap at 212 lines.
-        size_t bytes = d.size() - 7;
-        a.w = 256;
-        a.h = int(bytes >= 0x8000 ? 256 : std::min<size_t>(bytes / 128, 212));
-        a.isSc5 = true;
-        a.sc5File = d;
-        a.source.resize(size_t(a.w) * a.h);
-        for (size_t i = 0; i < a.source.size(); ++i) {
-            uint8_t b = d[7 + i / 2];
-            a.source[i] = (i & 1) ? (b & 15) : (b >> 4);
-        }
-    }
-    a.selX = a.selY = -1;
-    a.perm = msx::identity();
-    a.optimising = false;
-    a.report.clear();
-    a.status = "Image loaded. Click a 16x16 tile.";
-    refresh(a);
-    if (ext == "ge5") {
-        a.status = loadEmbeddedPalette(a, a.sc5File)
-                       ? "GE5 loaded with its own palette. Click a 16x16 tile."
-                       : "GE5 loaded, but it holds no palette: load a .pl5.";
-    }
-}
-
-// Writes every non-empty tile as assembler data.
-static void exportAsm(App& a) {
-    std::string path = fileDialog(a, true, "Assembler source", "asm", "sprites.asm");
-    if (path.empty()) return;
-    std::ofstream f(fsPath(path));
-    int tiles = 0;
-    auto db = [&](const uint8_t* d, int n) {
-        for (int i = 0; i < n; ++i) {
-            char b[8];
-            std::snprintf(b, sizeof b, "0%02Xh", d[i]);
-            f << (i % 16 ? "," : "    db ") << b << (i % 16 == 15 ? "\n" : "");
-        }
-    };
-    for (int ty = 0; ty * 16 < a.h; ++ty)
-        for (int tx = 0; tx * 16 < a.w; ++tx) {
-            auto r = a.converter.convert(tileAt(a, tx, ty), a.pal, a.maxSprites);
-            if (r.sprites.empty()) continue;
-            ++tiles;
-            for (size_t i = 0; i < r.sprites.size(); ++i) {
-                f << "tile_" << tx << "_" << ty << "_spr" << i << "_pattern:\n";
-                db(r.sprites[i].pattern, 32);
-                f << "tile_" << tx << "_" << ty << "_spr" << i << "_color:\n";
-                db(r.sprites[i].color, 16);
-            }
-        }
-    a.status = f ? "Exported " + std::to_string(tiles) + " tiles to " + path : "Could not write " + path;
-}
-
-// Applies a new order; transparency and locks travel with their colours.
-static void setPerm(App& a, const msx::Perm& next) {
-    auto locked = a.locked;
-    int bg = a.background, sel = a.selColor;
-    for (int i = 0; i < 16; ++i) {
-        int from = a.perm[i], to = next[i];
-        a.locked[to] = locked[from];
-        if (from == bg) a.background = to;
-        if (from == sel) a.selColor = to;
-    }
-    a.perm = next;
-    a.report.clear();
-    refresh(a);
-}
-
-static void swapColors(App& a, int x, int y) {
-    msx::Perm next = a.perm;
-    for (auto& p : next) p = uint8_t(p == x ? y : p == y ? x : p);
-    setPerm(a, next);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
 }
 
 // MSX2 channels are 3 bits, so the sliders run from 0 to 7.
@@ -295,99 +76,25 @@ static void colorSliders(App& a) {
     refresh(a);
 }
 
-struct Stats { double error = 0; int wrong = 0, sprites = 0, most = 0; };
-
-// Measures the current palette order with the real converter.
-static Stats measure(const App& a) {
-    Stats s;
-    for (int ty = 0; ty * 16 < a.h; ++ty)
-        for (int tx = 0; tx * 16 < a.w; ++tx) {
-            msx::Tile in = tileAt(a, tx, ty);
-            msx::Result r = a.converter.convert(in, a.pal, a.maxSprites);
-            msx::Tile out = msx::render(r.sprites);
-            for (int y = 0; y < 16; ++y)
-                for (int x = 0; x < 16; ++x)
-                    if (in[y][x] != msx::TRANSPARENT)
-                        s.error += out[y][x] == msx::TRANSPARENT ? 1e6 : msx::colorDist(a.pal[in[y][x]], a.pal[out[y][x]]);
-            s.wrong += r.wrongPixels;
-            s.sprites += int(r.sprites.size());
-            s.most = std::max(s.most, int(r.sprites.size()));
-        }
-    return s;
+static void exportAsm(App& a) {
+    std::string path = fileDialog(a, true, "Assembler source", "asm", "sprites.asm");
+    if (!path.empty()) writeAsm(a, path);
 }
 
-static void startOptimise(App& a) {
-    std::vector<msx::Tile> tiles;
-    for (int ty = 0; ty * 16 < a.h; ++ty)
-        for (int tx = 0; tx * 16 < a.w; ++tx) tiles.push_back(tileAt(a, tx, ty));
-    auto locked = a.locked;
-    locked[0] = locked[a.background] = true;
-    a.optimizer.start(a.converter, tiles, a.pal, locked, a.maxSprites);
-    a.optimising = true;
-}
-
-static void finishOptimise(App& a) {
-    a.optimising = false;
-    Stats before = measure(a);
-    msx::Perm old = a.perm, next;
-    for (int i = 0; i < 16; ++i) next[i] = a.optimizer.best()[old[i]];
-    a.perm = next;
-    refresh(a);
-    Stats after = measure(a);
-    bool better = after.error < before.error || (after.error == before.error && after.sprites < before.sprites);
-    if (!better) { a.perm = old; refresh(a); after = before; }
-    char b[256];
-    std::snprintf(b, sizeof b, "%s\nSprites: %d -> %d\nMost per tile: %d -> %d\nWrong pixels: %d -> %d",
-                  better ? "Palette reordered." : "No better order found.",
-                  before.sprites, after.sprites, before.most, after.most, before.wrong, after.wrong);
-    a.report = b;
-}
-
-// optimised.pl5 keeps the original layout; optimised.sc5 holds the remapped pixels.
+// Asks for both names before writing anything.
 static void saveOptimised(App& a) {
-    std::vector<uint8_t> pal = a.palData;
-    if (pal.size() < size_t(a.palBank + 1) * 32) { a.status = "Load a palette first."; return; }
-    for (int i = 0; i < 16; ++i)
-        std::copy_n(&a.palData[a.palBank * 32 + i * 2], 2, &pal[a.palBank * 32 + a.perm[i] * 2]);
-    bool fits = a.w && a.w <= 256 && a.h <= 256;
     bool ge5 = lowerExt(a.imagePath) == "ge5";
     std::string imgOut;
-    if (fits) {
+    if (fitsSc5(a)) {
         imgOut = fileDialog(a, true, "MSX screen 5 image", ge5 ? "ge5" : "sc5",
                             ge5 ? "optimised.ge5" : "optimised.sc5");
         if (imgOut.empty()) return;
     }
     std::string palOut = fileDialog(a, true, "Palette", "pl5", "optimised.pl5");
     if (palOut.empty()) return;
-    auto header = [](size_t start, size_t len) {
-        size_t end = start + len - 1;
-        return std::vector<uint8_t>{0xFE, uint8_t(start), uint8_t(start >> 8),
-                                    uint8_t(end), uint8_t(end >> 8), 0, 0};
-    };
-    std::ofstream pf(fsPath(palOut), std::ios::binary);
-    if (a.palHeader) {
-        auto h = header(0x7680, pal.size());
-        pf.write((const char*)h.data(), h.size());
-    }
-    pf.write((const char*)pal.data(), pal.size());
-
-    if (!fits) { a.status = pf ? "Saved the palette only (no image that fits SC5)." : "Could not save the palette."; return; }
-    std::vector<uint8_t> out = a.sc5File;
-    if (!a.isSc5) {
-        out = header(0, 212 * 128);
-        out.resize(7 + 212 * 128, uint8_t(a.background * 0x11));
-    }
-    for (int y = 0; y < a.h && 7 + (y + 1) * 128 <= int(out.size()); ++y)
-        for (int x = 0; x < a.w; ++x) {
-            uint8_t& b = out[7 + y * 128 + x / 2];
-            uint8_t v = a.pixels[y * a.w + x];
-            b = (x & 1) ? uint8_t((b & 0xF0) | v) : uint8_t((b & 0x0F) | (v << 4));
-        }
-    // A full VRAM dump also carries the palette table.
-    if (a.isSc5 && out.size() >= 7 + 0x76A0) std::copy_n(&pal[a.palBank * 32], 32, &out[7 + 0x7680]);
-    std::ofstream f(fsPath(imgOut), std::ios::binary);
-    f.write((const char*)out.data(), out.size());
-    a.status = f && pf ? std::string("Saved the palette and image.") : std::string("Could not save the files.");
+    bool ok = writePalette(a, palOut) && (imgOut.empty() || writeImage(a, imgOut));
+    a.status = !ok ? "Could not save the files."
+               : imgOut.empty() ? "Saved the palette only (no image that fits SC5)." : "Saved the palette and image.";
 }
 
 static ImU32 col(msx::RGB c) { return IM_COL32(c.r, c.g, c.b, 255); }
@@ -402,41 +109,98 @@ static void drawGrid(const App& a, float cell, F colorOf) {
             ImVec2 p(o.x + x * cell, o.y + y * cell), q(p.x + cell, p.y + cell);
             int c = colorOf(x, y);
             ImU32 empty = (x + y) & 1 ? IM_COL32(55, 55, 55, 255) : IM_COL32(75, 75, 75, 255);
+            if (a.solidBackground)
+                empty = ImGui::ColorConvertFloat4ToU32({a.backColor[0], a.backColor[1], a.backColor[2], 1});
             dl->AddRectFilled(p, q, c == msx::TRANSPARENT ? empty : col(a.pal[c]));
         }
     ImGui::Dummy(ImVec2(16 * cell, 16 * cell));
+}
+
+// Converts every tile and draws what the sprites would display.
+static void buildSpriteImage(App& a) {
+    std::vector<uint8_t> rgba(size_t(a.w) * a.h * 4, 0);
+    a.spriteWrong = a.spriteCount = 0;
+    for (int ty = 0; ty * 16 < a.h; ++ty)
+        for (int tx = 0; tx * 16 < a.w; ++tx) {
+            msx::Result r = a.converter.convert(tileAt(a, tx, ty), a.pal, a.maxSprites);
+            msx::Tile out = msx::render(r.sprites);
+            a.spriteWrong += r.wrongPixels;
+            a.spriteCount += int(r.sprites.size());
+            for (int y = 0; y < 16 && ty * 16 + y < a.h; ++y)
+                for (int x = 0; x < 16 && tx * 16 + x < a.w; ++x) {
+                    size_t i = size_t(ty * 16 + y) * a.w + tx * 16 + x;
+                    int c = out[y][x];
+                    if (c == msx::TRANSPARENT) {   // background shows through
+                        if (!a.isSc5 && a.source[i * 4 + 3] < 128) continue;
+                        c = a.background;
+                    }
+                    msx::RGB v = a.pal[c];
+                    rgba[i * 4] = v.r; rgba[i * 4 + 1] = v.g; rgba[i * 4 + 2] = v.b; rgba[i * 4 + 3] = 255;
+                }
+        }
+    uploadTexture(a.spriteTexture, a.w, a.h, rgba);
+    a.spritesDirty = false;
 }
 
 static void imagePanel(App& a) {
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 300);
     ImGui::InputText("Image (.png/.sc5/.ge5)", a.imagePath, sizeof a.imagePath);
     ImGui::SameLine();
-    if (ImGui::Button("Load##img")) loadImage(a);
+    bool browse_img = false;
+    if (ImGui::Button("Load##img")) {
+        if (a.imagePath[0]) loadImage(a);
+        else browse_img = true;
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Browse...##img")) {
-        std::string p = fileDialog(a, false, "Images", "png,sc5,ge5");
+    if (ImGui::Button("Browse...##img") || browse_img) {
+        std::string p = fileDialog(a, false, "Images", "png,sc5,ge5", nullptr, a.imagePath);
         if (!p.empty()) { std::snprintf(a.imagePath, sizeof a.imagePath, "%s", p.c_str()); loadImage(a); }
     }
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 300);
     ImGui::InputText("Palette (.pl5)", a.palPath, sizeof a.palPath);
     ImGui::SameLine();
-    if (ImGui::Button("Load##pal")) loadPalette(a);
+    bool browse_pal = false;
+    if (ImGui::Button("Load##pal")) {
+        if (a.palPath[0]) loadPalette(a);
+        else browse_pal = true;
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Browse...##pal")) {
-        std::string p = fileDialog(a, false, "Palette", "pl5");
+    if (ImGui::Button("Browse...##pal") || browse_pal) {
+        std::string p = fileDialog(a, false, "Palette", "pl5", nullptr,
+                                   a.palPath[0] ? a.palPath : a.imagePath);
         if (!p.empty()) { std::snprintf(a.palPath, sizeof a.palPath, "%s", p.c_str()); loadPalette(a); }
     }
     ImGui::SetNextItemWidth(150);
     ImGui::SliderFloat("Zoom", &a.zoom, 1.0f, 8.0f, "%.0fx");
     ImGui::SameLine();
     if (ImGui::Checkbox("Show in MSX palette", &a.showConverted)) refresh(a);
+    ImGui::SameLine();
+    ImGui::Checkbox("Show sprite result", &a.showSprites);
+    if (a.showSprites && a.w) {
+        if (a.spritesDirty) buildSpriteImage(a);
+        ImGui::Text("%d sprites, %d wrong pixels", a.spriteCount, a.spriteWrong);
+    }
+    const char* scales[] = {"Auto", "1x", "2x", "3x", "4x", "8x"};
+    const int values[] = {0, 1, 2, 3, 4, 8};
+    int current = 0;
+    while (values[current] != a.scaleChoice) ++current;
+    ImGui::SetNextItemWidth(100);
+    if (ImGui::Combo("Downscale", &current, scales, 6)) {
+        a.scaleChoice = values[current];
+        if (a.rawW) applyScale(a);
+    }
+    if (a.rawW) {
+        ImGui::SameLine();
+        ImGui::Text("detected %dx: %dx%d -> %dx%d", a.detected, a.rawW, a.rawH, a.w, a.h);
+    }
     ImGui::TextUnformatted(a.status.c_str());
 
     ImGui::BeginChild("canvas", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     if (a.w) {
+        if (a.textureDirty) { uploadTexture(a.texture, a.w, a.h, a.rgba); a.textureDirty = false; }
         float z = float(int(a.zoom + 0.5f));
         ImVec2 o = ImGui::GetCursorScreenPos();
-        ImGui::Image((ImTextureID)(intptr_t)a.texture, ImVec2(a.w * z, a.h * z));
+        ImGui::Image((ImTextureID)(intptr_t)(a.showSprites ? a.spriteTexture : a.texture), ImVec2(a.w * z, a.h * z));
         if (ImGui::IsItemClicked()) {
             ImVec2 m = ImGui::GetMousePos();
             a.selX = int((m.x - o.x) / (16 * z));
@@ -493,11 +257,13 @@ static void palettePanel(App& a) {
         if (i % 8 != 7) ImGui::SameLine();
     }
     if (from >= 0 && from != to) swapColors(a, from, to);
+    ImGui::Checkbox("Swap also renumbers image pixels", &a.remapOnSwap);
+    ImGui::Checkbox("Keep image colours on palette load", &a.keepImageColors);
     colorSliders(a);
     int banks = int(a.palData.size() / 32);
     if (banks > 1) {
         ImGui::SetNextItemWidth(150);
-        if (ImGui::SliderInt("Palette no.", &a.palBank, 0, banks - 1)) applyPalette(a);
+        if (ImGui::SliderInt("Palette no.", &a.palBank, 0, banks - 1)) { freezeColors(a); applyPalette(a); }
     }
     ImGui::Spacing();
     ImGui::SetNextItemWidth(150);
@@ -553,9 +319,17 @@ static void spritePanel(App& a) {
     ImGui::TextUnformatted("Source tile");
     drawGrid(a, cell, [&](int x, int y) { return int(in[y][x]); });
     ImGui::EndGroup();
+
+    ImGui::Checkbox("Solid background", &a.solidBackground);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!a.solidBackground);
+    ImGui::SetNextItemWidth(140);
+    ImGui::ColorEdit3("##background", a.backColor, ImGuiColorEditFlags_DisplayHex);
+    ImGui::EndDisabled();
 }
 
 int main(int argc, char** argv) {
+    if (wantsCli(argc, argv)) return runCli(argc, argv);   // no window needed
     if (!glfwInit()) return 1;
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
@@ -600,7 +374,7 @@ int main(int argc, char** argv) {
         ImGui::SetNextWindowPos({0, 0});
         ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
         ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
-        float topHeight = ImGui::GetContentRegionAvail().y - 250;
+        float topHeight = ImGui::GetContentRegionAvail().y - 285;
         float imageWidth = ImGui::GetContentRegionAvail().x - 390;
         if (app.optimising) {   // a slice of about 30 ms per frame keeps the window responsive
             double until = glfwGetTime() + 0.03;

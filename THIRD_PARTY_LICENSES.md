@@ -14,6 +14,8 @@ licenses, all of which are compatible with GPLv3. CMake downloads the first four
 | OpenGL | system | rendering | provided by the operating system or driver |
 | GTK 3 (Linux only) | system | file dialog backend | LGPL-2.1-or-later |
 
+CMakeLists.txt changes one line of Native File Dialog Extended (`nfd_win.cpp`) and marks it as altered.
+
 The license texts of the downloaded libraries follow.
 
 ## Dear ImGui
